@@ -1,10 +1,11 @@
-{
+{  // 定义此工作区的扩展建议
     // See http://go.microsoft.com/fwlink/?LinkId=827846
     // for the documentation about the extensions.json format
-    "recommendations": [
-        "platformio.platformio-ide"
-    ],
-    "unwantedRecommendations": [
-        "ms-vscode.cpptools-extension-pack"
-    ]
-}
+    "recommendations": [  // 列出适合本项目的扩展
+        "platformio.platformio-ide"  // 推荐使用 PlatformIO 管理依赖和编译
+    ],  // 结束推荐列表
+    "unwantedRecommendations": [  // 以下扩展不在本工作区推荐
+        "ms-vscode.cpptools-extension-pack",  // 不提示安装整套 C++ 扩展包
+        "pioarduino.pioarduino-ide"  // 不推荐与现有环境并存的另一套 IDE
+    ]  // 结束排除列表
+}  // 结束工作区建议

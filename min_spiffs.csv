@@ -1,7 +1,13 @@
 # Name,   Type, SubType, Offset,  Size, Flags
+# 20 KiB for Wi-Fi credentials, admin PIN and DNS rules.
 nvs,      data, nvs,     0x9000,  0x5000,
+# Boot slot metadata retained for compatibility.
 otadata,  data, ota,     0xe000,  0x2000,
+# Primary firmware starts at offset 0x10000.
 app0,     app,  ota_0,   0x10000, 0x1E0000,
+# Reserved second slot. The web UI does not install updates.
 app1,     app,  ota_1,   0x1F0000,0x1E0000,
+# Legacy file system space. The web page is built into the app.
 spiffs,   data, spiffs,  0x3D0000,0x20000,
+# 64 KiB reserved for crash dumps.
 coredump, data, coredump,0x3F0000,0x10000,

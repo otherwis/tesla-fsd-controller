@@ -1,899 +1,288 @@
-#pragma once
-// ── DNS whitelist/blacklist module ────────────────────────────────────────────
-// Compiled only when WIFI_BRIDGE_ENABLED. Single-TU: handlers.h defines
-// MOD_DNS_IMPLEMENTATION before including this so the definition compiles
-// exactly once in main.cpp's TU.
-//
-// This header is ALSO included from IDF lwIP C code via lwip_hooks.h — from
-// that side only the extern "C" declarations are visible (no Arduino/WiFi.h).
-//
-// Port of pudge9527/tesla-fsd-wifi-controller dns_whitelist.cpp +
-// dns_ip_blocker.cpp merged into a single translation-unit header.
-
-#ifdef WIFI_BRIDGE_ENABLED
-
-#include <stdint.h>
-#include <stddef.h>
-
-#ifdef __cplusplus
-extern "C" {
-#endif
-
-// Return 1=allow, 0=drop, -1=fall through to default lwIP forwarding.
-// Takes destination IP in NETWORK byte order (as lwIP stores ip4_addr.addr).
-int dnsHookIp4CanForward(uint32_t destAddrNetOrder);
-
-// Periodic service: keeps the blocklist IP cache fresh. Call from loop().
-void dnsIpPolicyService(const char* allowlistRules,
-                        const char* blocklistRules,
-                        int rulesEnabled,
-                        int upstreamReady);
-
-// Record an IP just resolved for `domain` (called when a blocked-name query
-// comes in so subsequent hardcoded-IP traffic to that host is dropped).
-void dnsIpBlockerRememberDomain(const char* domain, int upstreamReady);
-
-// Flush the IP cache (e.g. when rules change or WiFi drops).
-void dnsIpBlockerClear(void);
-
-// Observability: outDrops = cumulative packets dropped by the lwIP hook,
-// outCacheCount = current number of blocked IPs cached,
-// outCachePeak = historical high-water mark since boot or last clear.
-// Pass NULL for any output to skip.
-void dnsIpBlockerGetStats(uint32_t* outDrops, uint32_t* outCacheCount, uint32_t* outCachePeak);
-
-#ifdef __cplusplus
-}
-#endif
-
-// ── C++-side Arduino interface (only visible when compiled as C++) ────────────
-#ifdef __cplusplus
-
-#include <Arduino.h>
-#include <freertos/FreeRTOS.h>
-#include <WiFi.h>
-#include <WiFiUdp.h>
-#include <cctype>
-#include <cstring>
-
-// Buffer size for allow/block rule strings. 1024 was too small — user-customized
-// allowlists (full preset + extra domains) exceed 1024 and the /api/set handler
-// silently drops oversize writes. 3072 leaves headroom for ~30 extra entries
-// past the default preset while still staying well within NVS blob limits.
-static constexpr size_t kDnsRuleBufSize = 3072;
-
-struct DNSFilterConfig {
-    bool enabled = false;
-    char allowlist[kDnsRuleBufSize] = {};
-    char blocklist[kDnsRuleBufSize] = {};
-};
-
-static constexpr size_t kDnsBlockedDomainCapacity = 50;
-
-struct DNSBlockedDomainStatEntry {
-    char domain[128] = {};
-    uint32_t count = 0;
-    uint32_t lastBlockedAtUptimeSeconds = 0;
-};
-
-class DNSWhitelistServer {
-  public:
-    bool begin(uint16_t port = 53);
-    void stop();
-    void processNextRequest(const DNSFilterConfig& cfg, bool upstreamReady);
-    size_t copyBlockedDomains(DNSBlockedDomainStatEntry* dest, size_t maxEntries, uint32_t& totalBlockedCount);
-    void clearBlockedRequests();
-
-  private:
-    WiFiUDP udp_;
-    WiFiUDP upstreamUdp_;
-    bool started_ = false;
-    DNSBlockedDomainStatEntry blockedDomains_[kDnsBlockedDomainCapacity];
-    size_t blockedDomainCount_ = 0;
-    uint32_t totalBlockedCount_ = 0;
-
-    String normalizeDomain(const String& domain) const;
-    bool parseDomainName(const uint8_t* query, size_t length, size_t& offset, String& domain) const;
-    bool skipDomainName(const uint8_t* packet, size_t length, size_t& offset) const;
-    bool hasDomainRules(const char* rules) const;
-    bool listContainsDomain(const char* rules, const String& domain) const;
-    bool isAllowedDomain(const DNSFilterConfig& cfg, const String& domain) const;
-    void logBlockedRequest(const String& domain);
-    bool forwardUpstreamQuery(const uint8_t* query, size_t queryLength, uint8_t* response, size_t responseCapacity, size_t& responseLength);
-    void cacheAllowedAddressesFromResponse(const String& domain, const uint8_t* response, size_t responseLength);
-    void sendBlockedResponse(const uint8_t* query, size_t questionEnd, uint16_t requestFlags, uint16_t qType);
-    void sendErrorResponse(const uint8_t* query, size_t questionEnd, uint16_t requestFlags, uint16_t rcode);
-    void sendNoAnswerResponse(const uint8_t* query, size_t questionEnd, uint16_t requestFlags);
-    void sendIPv4Answer(const uint8_t* query, size_t questionEnd, uint16_t requestFlags, const IPAddress& ip);
-};
-
-#endif // __cplusplus
-
-// ── Implementation ────────────────────────────────────────────────────────────
-// Defined once in the main TU (handlers.h sets MOD_DNS_IMPLEMENTATION before
-// including this header). All internal helpers are `static` to keep linkage
-// private to this TU.
-#ifdef MOD_DNS_IMPLEMENTATION
-
-namespace {
-
-// ── DNS packet helpers ───────────────────────────────────────────────────────
-constexpr uint16_t kDnsHeaderSize = 12;
-constexpr uint16_t kDnsTypeA = 1;
-constexpr uint16_t kDnsTypeAAAA = 28;
-constexpr uint16_t kDnsClassIN = 1;
-constexpr uint32_t kDnsTtlSeconds = 60;
-constexpr uint32_t kDnsForwardTimeoutMs = 1200;
-
-portMUX_TYPE gDnsBlockedLogMux = portMUX_INITIALIZER_UNLOCKED;
-
-uint16_t readU16(const uint8_t* ptr) {
-    return static_cast<uint16_t>((ptr[0] << 8) | ptr[1]);
-}
-
-void writeU16(uint8_t* ptr, uint16_t value) {
-    ptr[0] = static_cast<uint8_t>((value >> 8) & 0xFF);
-    ptr[1] = static_cast<uint8_t>(value & 0xFF);
-}
-
-void writeU32(uint8_t* ptr, uint32_t value) {
-    ptr[0] = static_cast<uint8_t>((value >> 24) & 0xFF);
-    ptr[1] = static_cast<uint8_t>((value >> 16) & 0xFF);
-    ptr[2] = static_cast<uint8_t>((value >> 8) & 0xFF);
-    ptr[3] = static_cast<uint8_t>(value & 0xFF);
-}
-
-bool domainMatchesRule(const String& domain, const String& rule) {
-    if (rule.isEmpty()) return false;
-    if (domain == rule) return true;
-    if (domain.length() <= rule.length()) return false;
-
-    size_t offset = domain.length() - rule.length();
-    return domain.endsWith(rule) && domain[offset - 1] == '.';
-}
-
-// ── IP blocker state (shared with lwIP hook) ─────────────────────────────────
-constexpr size_t kBlockedIpCapacity = 256;
-constexpr uint32_t kIpEntryTtlSeconds = 3600;
-constexpr uint32_t kRuleResolveIntervalSeconds = 15;
-constexpr uint32_t kFullRefreshIntervalSeconds = 300;
-
-struct CachedIpEntry {
-    uint32_t ipHostOrder = 0;
-    char domain[128] = {};
-    uint32_t lastSeenAtSeconds = 0;
-};
-
-portMUX_TYPE gDnsIpPolicyMux = portMUX_INITIALIZER_UNLOCKED;
-CachedIpEntry gBlockedIps[kBlockedIpCapacity];
-size_t gBlockedIpCount = 0;
-char gBlocklistSnapshot[kDnsRuleBufSize] = {};
-uint32_t gLastBlockResolveAtSeconds = 0;
-uint32_t gLastFullRefreshAtSeconds = 0;
-size_t gNextBlockResolveRuleIndex = 0;
-volatile uint32_t gIpForwardDropCount = 0;
-volatile uint32_t gIpCachePeakCount = 0;
-
-// Staging buffer for atomic rule-set swaps. Populated OUTSIDE the critical
-// section (may block on WiFi.hostByName per rule), then copied into gBlockedIps
-// inside a short lock so the hook never sees a half-empty cache during a
-// preset switch. 64 rules is far more than any realistic user blocklist.
-constexpr size_t kStagingCapacity = 64;
-CachedIpEntry gStagingIps[kStagingCapacity];
-
-String normalizeDomainCstr(const char* domain) {
-    String normalized = domain == nullptr ? "" : String(domain);
-    normalized.trim();
-    normalized.toLowerCase();
-    while (normalized.endsWith(".")) {
-        normalized.remove(normalized.length() - 1);
-    }
-    return normalized;
-}
-
-bool hasRules(const char* rules) {
-    if (rules == nullptr) return false;
-    const char* cursor = rules;
-    while (*cursor) {
-        while (*cursor && (isspace(static_cast<unsigned char>(*cursor)) || *cursor == ',' || *cursor == ';')) {
-            ++cursor;
-        }
-        if (!*cursor) break;
-        return true;
-    }
-    return false;
-}
-
-bool snapshotMatches(const char* rules, const char* snapshot) {
-    String current = rules == nullptr ? "" : String(rules);
-    return current.equals(snapshot == nullptr ? "" : String(snapshot));
-}
-
-void clearEntries(CachedIpEntry* entries, size_t capacity, size_t& count) {
-    for (size_t i = 0; i < capacity; ++i) {
-        entries[i] = CachedIpEntry{};
-    }
-    count = 0;
-}
-
-void pruneEntriesLocked(CachedIpEntry* entries, size_t capacity, size_t& count, uint32_t nowSeconds) {
-    size_t writeIndex = 0;
-    for (size_t i = 0; i < count; ++i) {
-        if (nowSeconds - entries[i].lastSeenAtSeconds <= kIpEntryTtlSeconds) {
-            if (writeIndex != i) {
-                entries[writeIndex] = entries[i];
-            }
-            ++writeIndex;
-        }
-    }
-    for (size_t i = writeIndex; i < capacity; ++i) {
-        entries[i] = CachedIpEntry{};
-    }
-    count = writeIndex;
-}
-
-void addOrRefreshEntryLocked(CachedIpEntry* entries, size_t capacity, size_t& count,
-                             const String& domain, uint32_t ipHostOrder, uint32_t nowSeconds) {
-    if (ipHostOrder == 0) return;
-
-    for (size_t i = 0; i < count; ++i) {
-        if (entries[i].ipHostOrder == ipHostOrder) {
-            entries[i].lastSeenAtSeconds = nowSeconds;
-            if (domain.length() > 0) {
-                domain.toCharArray(entries[i].domain, sizeof(entries[i].domain));
-            }
-            return;
-        }
-    }
-
-    CachedIpEntry entry = {};
-    entry.ipHostOrder = ipHostOrder;
-    entry.lastSeenAtSeconds = nowSeconds;
-    domain.toCharArray(entry.domain, sizeof(entry.domain));
-
-    if (count < capacity) {
-        entries[count++] = entry;
-        if (count > gIpCachePeakCount) gIpCachePeakCount = count;
-        return;
-    }
-    gIpCachePeakCount = capacity;  // cache is full → peak at capacity
-
-    size_t oldestIndex = 0;
-    for (size_t i = 1; i < count; ++i) {
-        if (entries[i].lastSeenAtSeconds < entries[oldestIndex].lastSeenAtSeconds) {
-            oldestIndex = i;
-        }
-    }
-    entries[oldestIndex] = entry;
-}
-
-bool getRuleByIndex(const char* rules, size_t targetIndex, String& outRule) {
-    outRule = "";
-    if (rules == nullptr) return false;
-
-    size_t currentIndex = 0;
-    const char* cursor = rules;
-    while (*cursor) {
-        while (*cursor && (isspace(static_cast<unsigned char>(*cursor)) || *cursor == ',' || *cursor == ';')) {
-            ++cursor;
-        }
-        if (!*cursor) break;
-
-        const char* start = cursor;
-        while (*cursor && !(isspace(static_cast<unsigned char>(*cursor)) || *cursor == ',' || *cursor == ';')) {
-            ++cursor;
-        }
-
-        if (currentIndex == targetIndex) {
-            String rule(start, cursor - start);
-            outRule = normalizeDomainCstr(rule.c_str());
-            return !outRule.isEmpty();
-        }
-        ++currentIndex;
-    }
-    return false;
-}
-
-size_t countRules(const char* rules) {
-    size_t count = 0;
-    String rule;
-    while (getRuleByIndex(rules, count, rule)) {
-        ++count;
-    }
-    return count;
-}
-
-uint32_t ipAddressToHostOrder(const IPAddress& ip) {
-    return
-        (static_cast<uint32_t>(ip[0]) << 24) |
-        (static_cast<uint32_t>(ip[1]) << 16) |
-        (static_cast<uint32_t>(ip[2]) << 8) |
-        static_cast<uint32_t>(ip[3]);
-}
-
-void rememberResolvedIp(const String& domain, uint32_t ipHostOrder) {
-    uint32_t nowSeconds = millis() / 1000;
-
-    portENTER_CRITICAL(&gDnsIpPolicyMux);
-    pruneEntriesLocked(gBlockedIps, kBlockedIpCapacity, gBlockedIpCount, nowSeconds);
-    addOrRefreshEntryLocked(gBlockedIps, kBlockedIpCapacity, gBlockedIpCount, domain, ipHostOrder, nowSeconds);
-    portEXIT_CRITICAL(&gDnsIpPolicyMux);
-}
-
-void resolveAndRememberDomain(const String& domain) {
-    if (domain.isEmpty()) return;
-
-    IPAddress resolved;
-    if (WiFi.hostByName(domain.c_str(), resolved) == 1) {
-        rememberResolvedIp(domain, ipAddressToHostOrder(resolved));
-    }
-}
-
-// Build staging from rules OUTSIDE the lock — hostByName may block for
-// hundreds of ms per rule. Dedupes within staging. Returns populated count.
-size_t buildStaging(const char* blocklistRules, uint32_t nowSeconds) {
-    memset(gStagingIps, 0, sizeof(gStagingIps));
-    if (!hasRules(blocklistRules)) return 0;
-
-    size_t ruleCount = countRules(blocklistRules);
-    size_t stagingCount = 0;
-    for (size_t i = 0; i < ruleCount && stagingCount < kStagingCapacity; ++i) {
-        String rule;
-        if (!getRuleByIndex(blocklistRules, i, rule) || rule.isEmpty()) continue;
-        IPAddress resolved;
-        if (WiFi.hostByName(rule.c_str(), resolved) != 1) continue;
-        uint32_t ipHostOrder = ipAddressToHostOrder(resolved);
-        if (ipHostOrder == 0) continue;
-        bool dup = false;
-        for (size_t j = 0; j < stagingCount; ++j) {
-            if (gStagingIps[j].ipHostOrder == ipHostOrder) { dup = true; break; }
-        }
-        if (dup) continue;
-        gStagingIps[stagingCount].ipHostOrder = ipHostOrder;
-        gStagingIps[stagingCount].lastSeenAtSeconds = nowSeconds;
-        rule.toCharArray(gStagingIps[stagingCount].domain,
-                         sizeof(gStagingIps[stagingCount].domain));
-        stagingCount++;
-    }
-    return stagingCount;
-}
-
-// Caller holds gDnsIpPolicyMux. Overwrites gBlockedIps with staging in a
-// single short pass — hook sees either the coherent old set or the coherent
-// new set, never empty. strncpy (not String) because malloc inside a critical
-// section is unsafe (not interrupt-reentrant).
-void applyStagingLocked(size_t stagingCount, const char* blocklistRules, uint32_t nowSeconds) {
-    size_t oldCount = gBlockedIpCount;
-    for (size_t i = 0; i < stagingCount; ++i) {
-        gBlockedIps[i] = gStagingIps[i];
-    }
-    for (size_t i = stagingCount; i < oldCount; ++i) {
-        gBlockedIps[i] = CachedIpEntry{};
-    }
-    gBlockedIpCount = stagingCount;
-    if (stagingCount > gIpCachePeakCount) gIpCachePeakCount = (uint32_t)stagingCount;
-
-    memset(gBlocklistSnapshot, 0, sizeof(gBlocklistSnapshot));
-    if (blocklistRules != nullptr) {
-        strncpy(gBlocklistSnapshot, blocklistRules, sizeof(gBlocklistSnapshot) - 1);
-    }
-    gLastBlockResolveAtSeconds = nowSeconds;
-    gLastFullRefreshAtSeconds = nowSeconds;
-    gNextBlockResolveRuleIndex = 0;
-}
-
-bool containsIpLocked(const CachedIpEntry* entries, size_t count, uint32_t ipHostOrder) {
-    for (size_t i = 0; i < count; ++i) {
-        if (entries[i].ipHostOrder == ipHostOrder) return true;
-    }
-    return false;
-}
-
-}  // namespace
-
-// ── DNSWhitelistServer member definitions ────────────────────────────────────
-bool DNSWhitelistServer::begin(uint16_t port) {
-    stop();
-    started_ = udp_.begin(port) == 1;
-    return started_;
-}
-
-void DNSWhitelistServer::stop() {
-    udp_.stop();
-    started_ = false;
-}
-
-String DNSWhitelistServer::normalizeDomain(const String& domain) const {
-    String normalized = domain;
-    normalized.trim();
-    normalized.toLowerCase();
-    while (normalized.endsWith(".")) {
-        normalized.remove(normalized.length() - 1);
-    }
-    return normalized;
-}
-
-bool DNSWhitelistServer::parseDomainName(const uint8_t* query, size_t length, size_t& offset, String& domain) const {
-    domain = "";
-    bool first = true;
-
-    while (offset < length) {
-        uint8_t labelLength = query[offset++];
-        if (labelLength == 0) return true;
-        if ((labelLength & 0xC0) != 0 || offset + labelLength > length) return false;
-
-        if (!first) domain += '.';
-        for (uint8_t i = 0; i < labelLength; ++i) {
-            domain += static_cast<char>(query[offset++]);
-        }
-        first = false;
-    }
-    return false;
-}
-
-bool DNSWhitelistServer::skipDomainName(const uint8_t* packet, size_t length, size_t& offset) const {
-    while (offset < length) {
-        uint8_t labelLength = packet[offset++];
-        if (labelLength == 0) return true;
-        if ((labelLength & 0xC0) == 0xC0) {
-            return offset < length;
-        }
-        if ((labelLength & 0xC0) != 0 || offset + labelLength > length) return false;
-        offset += labelLength;
-    }
-    return false;
-}
-
-bool DNSWhitelistServer::hasDomainRules(const char* rules) const {
-    return hasRules(rules);
-}
-
-bool DNSWhitelistServer::listContainsDomain(const char* rules, const String& domain) const {
-    if (rules == nullptr || domain.isEmpty()) return false;
-
-    const char* cursor = rules;
-    while (*cursor) {
-        while (*cursor && (isspace(static_cast<unsigned char>(*cursor)) || *cursor == ',' || *cursor == ';')) {
-            ++cursor;
-        }
-        if (!*cursor) break;
-
-        const char* start = cursor;
-        while (*cursor && !(isspace(static_cast<unsigned char>(*cursor)) || *cursor == ',' || *cursor == ';')) {
-            ++cursor;
-        }
-
-        String rule(start, cursor - start);
-        rule = normalizeDomain(rule);
-        if (domainMatchesRule(domain, rule)) return true;
-    }
-    return false;
-}
-
-// Longest matching rule length (0 = no match). Used for dnsmasq-style
-// "more specific rule wins" semantics between allow and block lists.
-static size_t longestRuleMatchLen(const char* rules, const String& domain) {
-    if (rules == nullptr || domain.isEmpty()) return 0;
-    size_t best = 0;
-    size_t idx = 0;
-    String rule;
-    while (getRuleByIndex(rules, idx, rule)) {
-        if (!rule.isEmpty() && domainMatchesRule(domain, rule)) {
-            if (rule.length() > best) best = rule.length();
-        }
-        ++idx;
-    }
-    return best;
-}
-
-bool DNSWhitelistServer::isAllowedDomain(const DNSFilterConfig& cfg, const String& domain) const {
-    if (!cfg.enabled) return true;
-    if (domain.isEmpty()) return false;
-
-    size_t blockLen = longestRuleMatchLen(cfg.blocklist, domain);
-    size_t allowLen = longestRuleMatchLen(cfg.allowlist, domain);
-
-    // dnsmasq semantics: more specific (longer) rule wins.
-    if (allowLen > 0 && allowLen >= blockLen) return true;
-    if (blockLen > 0) return false;
-    if (!hasDomainRules(cfg.allowlist)) return true;
-    return false;
-}
-
-void DNSWhitelistServer::logBlockedRequest(const String& domain) {
-    String normalizedDomain = normalizeDomain(domain);
-    if (normalizedDomain.isEmpty()) return;
-
-    uint32_t blockedAtUptimeSeconds = millis() / 1000;
-
-    portENTER_CRITICAL(&gDnsBlockedLogMux);
-    bool found = false;
-    for (size_t i = 0; i < blockedDomainCount_; ++i) {
-        if (normalizedDomain.equals(blockedDomains_[i].domain)) {
-            ++blockedDomains_[i].count;
-            blockedDomains_[i].lastBlockedAtUptimeSeconds = blockedAtUptimeSeconds;
-            found = true;
-            break;
-        }
-    }
-
-    if (!found && blockedDomainCount_ < kDnsBlockedDomainCapacity) {
-        DNSBlockedDomainStatEntry entry = {};
-        normalizedDomain.toCharArray(entry.domain, sizeof(entry.domain));
-        entry.count = 1;
-        entry.lastBlockedAtUptimeSeconds = blockedAtUptimeSeconds;
-        blockedDomains_[blockedDomainCount_++] = entry;
-    }
-    ++totalBlockedCount_;
-    portEXIT_CRITICAL(&gDnsBlockedLogMux);
-}
-
-bool DNSWhitelistServer::forwardUpstreamQuery(const uint8_t* query, size_t queryLength, uint8_t* response, size_t responseCapacity, size_t& responseLength) {
-    responseLength = 0;
-    if (query == nullptr || response == nullptr || queryLength == 0 || responseCapacity == 0) return false;
-
-    IPAddress dnsServerIP = WiFi.dnsIP(0);
-    if (dnsServerIP == IPAddress(0, 0, 0, 0)) return false;
-
-    upstreamUdp_.stop();
-    if (upstreamUdp_.begin(0) != 1) return false;
-
-    bool success = false;
-    do {
-        if (!upstreamUdp_.beginPacket(dnsServerIP, 53)) break;
-        if (upstreamUdp_.write(query, queryLength) != queryLength) break;
-        if (!upstreamUdp_.endPacket()) break;
-
-        uint32_t start = millis();
-        while (millis() - start < kDnsForwardTimeoutMs) {
-            int packetSize = upstreamUdp_.parsePacket();
-            if (packetSize <= 0) {
-                delay(5);
-                continue;
-            }
-            if (packetSize > static_cast<int>(responseCapacity)) break;
-            int read = upstreamUdp_.read(response, packetSize);
-            if (read > 0) {
-                responseLength = static_cast<size_t>(read);
-                success = true;
-            }
-            break;
-        }
-    } while (false);
-
-    upstreamUdp_.stop();
-    return success;
-}
-
-void DNSWhitelistServer::cacheAllowedAddressesFromResponse(const String& domain, const uint8_t* response, size_t responseLength) {
-    if (response == nullptr || responseLength < kDnsHeaderSize) return;
-
-    uint16_t qdCount = readU16(response + 4);
-    uint16_t anCount = readU16(response + 6);
-    size_t offset = kDnsHeaderSize;
-
-    for (uint16_t i = 0; i < qdCount; ++i) {
-        if (!skipDomainName(response, responseLength, offset) || offset + 4 > responseLength) return;
-        offset += 4;
-    }
-
-    for (uint16_t i = 0; i < anCount; ++i) {
-        if (!skipDomainName(response, responseLength, offset) || offset + 10 > responseLength) return;
-
-        uint16_t rrType = readU16(response + offset);
-        uint16_t rrClass = readU16(response + offset + 2);
-        uint16_t rdLength = readU16(response + offset + 8);
-        offset += 10;
-
-        if (offset + rdLength > responseLength) return;
-
-        if (rrType == kDnsTypeA && rrClass == kDnsClassIN && rdLength == 4) {
-            (void)domain;
-        }
-        offset += rdLength;
-    }
-}
-
-size_t DNSWhitelistServer::copyBlockedDomains(DNSBlockedDomainStatEntry* dest, size_t maxEntries, uint32_t& totalBlockedCount) {
-    totalBlockedCount = 0;
-    if (dest == nullptr || maxEntries == 0) return 0;
-
-    portENTER_CRITICAL(&gDnsBlockedLogMux);
-    totalBlockedCount = totalBlockedCount_;
-    size_t count = blockedDomainCount_ < maxEntries ? blockedDomainCount_ : maxEntries;
-
-    for (size_t i = 0; i < count; ++i) {
-        dest[i] = blockedDomains_[i];
-    }
-    portEXIT_CRITICAL(&gDnsBlockedLogMux);
-
-    for (size_t i = 0; i < count; ++i) {
-        size_t bestIndex = i;
-        for (size_t j = i + 1; j < count; ++j) {
-            if (dest[j].count < dest[bestIndex].count ||
-                (dest[j].count == dest[bestIndex].count && strcmp(dest[j].domain, dest[bestIndex].domain) < 0)) {
-                bestIndex = j;
-            }
-        }
-        if (bestIndex != i) {
-            DNSBlockedDomainStatEntry tmp = dest[i];
-            dest[i] = dest[bestIndex];
-            dest[bestIndex] = tmp;
-        }
-    }
-    return count;
-}
-
-void DNSWhitelistServer::clearBlockedRequests() {
-    portENTER_CRITICAL(&gDnsBlockedLogMux);
-    for (size_t i = 0; i < kDnsBlockedDomainCapacity; ++i) {
-        blockedDomains_[i] = DNSBlockedDomainStatEntry{};
-    }
-    blockedDomainCount_ = 0;
-    totalBlockedCount_ = 0;
-    portEXIT_CRITICAL(&gDnsBlockedLogMux);
-}
-
-void DNSWhitelistServer::sendErrorResponse(const uint8_t* query, size_t questionEnd, uint16_t requestFlags, uint16_t rcode) {
-    if (!started_) return;
-
-    uint8_t response[512] = {};
-    if (questionEnd > sizeof(response)) return;
-
-    memcpy(response, query, questionEnd);
-    uint16_t responseFlags = static_cast<uint16_t>(0x8000 | 0x0080 | (requestFlags & 0x0100) | (rcode & 0x000F));
-    writeU16(response + 2, responseFlags);
-    writeU16(response + 4, questionEnd > kDnsHeaderSize ? 1 : 0);
-    writeU16(response + 6, 0);
-    writeU16(response + 8, 0);
-    writeU16(response + 10, 0);
-
-    udp_.beginPacket(udp_.remoteIP(), udp_.remotePort());
-    udp_.write(response, questionEnd);
-    udp_.endPacket();
-}
-
-void DNSWhitelistServer::sendNoAnswerResponse(const uint8_t* query, size_t questionEnd, uint16_t requestFlags) {
-    sendErrorResponse(query, questionEnd, requestFlags, 0);
-}
-
-void DNSWhitelistServer::sendBlockedResponse(const uint8_t* query, size_t questionEnd, uint16_t requestFlags, uint16_t qType) {
-    if (qType == kDnsTypeA) {
-        sendIPv4Answer(query, questionEnd, requestFlags, IPAddress(0, 0, 0, 0));
-        return;
-    }
-    // Return a successful empty answer instead of REFUSED to reduce client
-    // fallback to alternate DNS paths when a domain is intentionally blocked.
-    sendNoAnswerResponse(query, questionEnd, requestFlags);
-}
-
-void DNSWhitelistServer::sendIPv4Answer(const uint8_t* query, size_t questionEnd, uint16_t requestFlags, const IPAddress& ip) {
-    if (!started_) return;
-
-    uint8_t response[512] = {};
-    const size_t answerSize = 16;
-    const size_t responseSize = questionEnd + answerSize;
-    if (responseSize > sizeof(response)) return;
-
-    memcpy(response, query, questionEnd);
-    uint16_t responseFlags = static_cast<uint16_t>(0x8000 | 0x0080 | (requestFlags & 0x0100));
-    writeU16(response + 2, responseFlags);
-    writeU16(response + 4, 1);
-    writeU16(response + 6, 1);
-    writeU16(response + 8, 0);
-    writeU16(response + 10, 0);
-
-    size_t offset = questionEnd;
-    response[offset++] = 0xC0;
-    response[offset++] = 0x0C;
-    writeU16(response + offset, kDnsTypeA);
-    offset += 2;
-    writeU16(response + offset, kDnsClassIN);
-    offset += 2;
-    writeU32(response + offset, kDnsTtlSeconds);
-    offset += 4;
-    writeU16(response + offset, 4);
-    offset += 2;
-    response[offset++] = ip[0];
-    response[offset++] = ip[1];
-    response[offset++] = ip[2];
-    response[offset++] = ip[3];
-
-    udp_.beginPacket(udp_.remoteIP(), udp_.remotePort());
-    udp_.write(response, responseSize);
-    udp_.endPacket();
-}
-
-void DNSWhitelistServer::processNextRequest(const DNSFilterConfig& cfg, bool upstreamReady) {
-    if (!started_) return;
-
-    int packetSize = udp_.parsePacket();
-    if (packetSize <= 0 || packetSize > 512) return;
-
-    uint8_t query[512] = {};
-    int read = udp_.read(query, packetSize);
-    if (read < static_cast<int>(kDnsHeaderSize)) return;
-
-    uint16_t requestFlags = readU16(query + 2);
-    uint16_t qdCount = readU16(query + 4);
-    uint16_t qr = requestFlags & 0x8000;
-    uint16_t opcode = (requestFlags >> 11) & 0x0F;
-
-    if (qr != 0 || opcode != 0 || qdCount != 1) {
-        sendErrorResponse(query, kDnsHeaderSize, requestFlags, 4);
-        return;
-    }
-
-    size_t offset = kDnsHeaderSize;
-    String domain;
-    if (!parseDomainName(query, read, offset, domain) || offset + 4 > static_cast<size_t>(read)) {
-        sendErrorResponse(query, kDnsHeaderSize, requestFlags, 1);
-        return;
-    }
-
-    const size_t questionEnd = offset + 4;
-    domain = normalizeDomain(domain);
-
-    uint16_t qType = readU16(query + offset);
-    uint16_t qClass = readU16(query + offset + 2);
-
-    if (qClass != kDnsClassIN) {
-        sendErrorResponse(query, questionEnd, requestFlags, 5);
-        return;
-    }
-
-    if (!isAllowedDomain(cfg, domain)) {
-        logBlockedRequest(domain);
-        dnsIpBlockerRememberDomain(domain.c_str(), upstreamReady ? 1 : 0);
-        sendBlockedResponse(query, questionEnd, requestFlags, qType);
-        return;
-    }
-
-    if (!upstreamReady) {
-        sendErrorResponse(query, questionEnd, requestFlags, 2);
-        return;
-    }
-
-    uint8_t upstreamResponse[512] = {};
-    size_t upstreamResponseLength = 0;
-    if (forwardUpstreamQuery(query, read, upstreamResponse, sizeof(upstreamResponse), upstreamResponseLength)) {
-        cacheAllowedAddressesFromResponse(domain, upstreamResponse, upstreamResponseLength);
-        udp_.beginPacket(udp_.remoteIP(), udp_.remotePort());
-        udp_.write(upstreamResponse, upstreamResponseLength);
-        udp_.endPacket();
-        return;
-    }
-
-    if (qType != kDnsTypeA) {
-        sendNoAnswerResponse(query, questionEnd, requestFlags);
-        return;
-    }
-
-    IPAddress resolved;
-    if (WiFi.hostByName(domain.c_str(), resolved) == 1) {
-        sendIPv4Answer(query, questionEnd, requestFlags, resolved);
-    } else {
-        sendErrorResponse(query, questionEnd, requestFlags, 3);
-    }
-}
-
-// ── C-linkage entry points (visible to lwIP hook) ────────────────────────────
-extern "C" void dnsIpPolicyService(const char* allowlistRules, const char* blocklistRules, int rulesEnabled, int upstreamReady) {
-    uint32_t nowSeconds = millis() / 1000;
-    bool blocklistHasRules = hasRules(blocklistRules);
-    (void)allowlistRules;
-
-    if (!rulesEnabled) {
-        portENTER_CRITICAL(&gDnsIpPolicyMux);
-        if (gBlockedIpCount > 0 || gBlocklistSnapshot[0] != '\0') {
-            clearEntries(gBlockedIps, kBlockedIpCapacity, gBlockedIpCount);
-            memset(gBlocklistSnapshot, 0, sizeof(gBlocklistSnapshot));
-            gLastBlockResolveAtSeconds = 0;
-            gLastFullRefreshAtSeconds = nowSeconds;
-            gNextBlockResolveRuleIndex = 0;
-        }
-        portEXIT_CRITICAL(&gDnsIpPolicyMux);
-        return;
-    }
-
-    bool snapshotChanged;
-    portENTER_CRITICAL(&gDnsIpPolicyMux);
-    snapshotChanged = !snapshotMatches(blocklistRules, gBlocklistSnapshot);
-    portEXIT_CRITICAL(&gDnsIpPolicyMux);
-
-    bool fullRefreshDue = blocklistHasRules &&
-        (nowSeconds - gLastFullRefreshAtSeconds >= kFullRefreshIntervalSeconds);
-
-    // Rule change OR scheduled full refresh: resolve into staging outside the
-    // lock, then atomic-swap. Old IPs remain blocked until the swap completes,
-    // so there is no window where the hook sees an empty cache (= "nothing is
-    // blocked right now") during a preset switch.
-    if (snapshotChanged || fullRefreshDue) {
-        if (!upstreamReady) return;  // cache stays on old IPs; retry next tick
-        size_t stagingCount = buildStaging(blocklistRules, nowSeconds);
-
-        portENTER_CRITICAL(&gDnsIpPolicyMux);
-        applyStagingLocked(stagingCount, blocklistRules, nowSeconds);
-        portEXIT_CRITICAL(&gDnsIpPolicyMux);
-        return;
-    }
-
-    if (!upstreamReady) return;
-
-    portENTER_CRITICAL(&gDnsIpPolicyMux);
-    pruneEntriesLocked(gBlockedIps, kBlockedIpCapacity, gBlockedIpCount, nowSeconds);
-    portEXIT_CRITICAL(&gDnsIpPolicyMux);
-
-    // Incremental per-rule refresh — add-or-refresh only (no clear), so the
-    // cache never dips to empty between ticks either.
-    if (blocklistHasRules && nowSeconds - gLastBlockResolveAtSeconds >= kRuleResolveIntervalSeconds) {
-        size_t ruleCount = countRules(blocklistRules);
-        if (ruleCount > 0) {
-            String rule;
-            if (!getRuleByIndex(blocklistRules, gNextBlockResolveRuleIndex, rule)) {
-                gNextBlockResolveRuleIndex = 0;
-                getRuleByIndex(blocklistRules, gNextBlockResolveRuleIndex, rule);
-            }
-            resolveAndRememberDomain(rule);
-            gLastBlockResolveAtSeconds = nowSeconds;
-            gNextBlockResolveRuleIndex = (gNextBlockResolveRuleIndex + 1) % ruleCount;
-        }
-    }
-}
-
-extern "C" void dnsIpBlockerRememberDomain(const char* domain, int upstreamReady) {
-    if (!upstreamReady) return;
-    String normalized = normalizeDomainCstr(domain);
-    if (normalized.isEmpty()) return;
-    resolveAndRememberDomain(normalized);
-}
-
-extern "C" void dnsIpBlockerClear(void) {
-    portENTER_CRITICAL(&gDnsIpPolicyMux);
-    clearEntries(gBlockedIps, kBlockedIpCapacity, gBlockedIpCount);
-    gIpForwardDropCount = 0;
-    gIpCachePeakCount   = 0;
-    portEXIT_CRITICAL(&gDnsIpPolicyMux);
-}
-
-extern "C" int dnsHookIp4CanForward(uint32_t destAddrNetOrder) {
-    // Hot path — called for every outbound IPv4 packet while NAPT is on.
-    // Short-circuit before touching the critical section when the blocker is
-    // disabled or the IP cache is empty. Per-packet overhead drops to a single
-    // volatile load + an atomic uint16 read, which is what users feel as
-    // "music streaming smoothly".
-    if (!cfg.ipBlockerEnabled) return -1;
-    if (gBlockedIpCount == 0)  return -1;
-
-    // lwIP passes ip4_addr.addr which is stored in NETWORK byte order on ESP32
-    // (little-endian host). Our cache stores in HOST order — byte-swap to match.
-    uint32_t destAddrHostOrder =
-        ((destAddrNetOrder & 0xFF000000u) >> 24) |
-        ((destAddrNetOrder & 0x00FF0000u) >> 8)  |
-        ((destAddrNetOrder & 0x0000FF00u) << 8)  |
-        ((destAddrNetOrder & 0x000000FFu) << 24);
-    uint32_t nowSeconds = millis() / 1000;
-
-    portENTER_CRITICAL(&gDnsIpPolicyMux);
-    pruneEntriesLocked(gBlockedIps, kBlockedIpCapacity, gBlockedIpCount, nowSeconds);
-
-    if (containsIpLocked(gBlockedIps, gBlockedIpCount, destAddrHostOrder)) {
-        gIpForwardDropCount++;
-        portEXIT_CRITICAL(&gDnsIpPolicyMux);
-        return 0;  // drop
-    }
-    portEXIT_CRITICAL(&gDnsIpPolicyMux);
-    return -1;  // fall through to default lwIP forwarding
-}
-
-extern "C" void dnsIpBlockerGetStats(uint32_t* outDrops, uint32_t* outCacheCount, uint32_t* outCachePeak) {
-    portENTER_CRITICAL(&gDnsIpPolicyMux);
-    if (outDrops)      *outDrops      = gIpForwardDropCount;
-    if (outCacheCount) *outCacheCount = (uint32_t)gBlockedIpCount;
-    if (outCachePeak)  *outCachePeak  = gIpCachePeakCount;
-    portEXIT_CRITICAL(&gDnsIpPolicyMux);
-}
-
-#endif // MOD_DNS_IMPLEMENTATION
-
-#endif // WIFI_BRIDGE_ENABLED
+#pragma once  // 同一编译单元只展开本头文件一次
+#ifdef WIFI_BRIDGE_ENABLED  // 仅在启用 Wi-Fi 桥接的固件中编译
+#include <stdint.h>  // 固定宽度的无符号整数类型
+
+// lwIP 的 C 源码也会引用此转发钩子。
+#ifdef __cplusplus  // 仅在 C++ 编译时展开以下部分
+extern "C" {  // 使用 C 链接约定供 lwIP 调用
+#endif  // 结束条件编译
+struct pbuf;  // 前置声明网络缓冲区类型
+int dnsHookIp4CanForward(const struct pbuf *packet, uint32_t destHostOrder);  // 转发钩子接收原始包和主机字节序目标地址
+#ifdef __cplusplus  // 仅在 C++ 编译时展开以下部分
+}  // 结束 C 链接声明
+#include <Arduino.h>  // Arduino 核心类型、串口和计时函数
+#include <WiFi.h>  // 管理热点和上游无线连接
+#include <atomic>  // 在不同任务之间安全传递标志和计数
+#include <lwip/sockets.h>  // UDP 套接字和 select 事件等待接口
+#include <lwip/pbuf.h>  // 按偏移读取 lwIP 链式数据包
+#include "dns_forward.h"  // 复用端口判定和 IP 表逻辑
+#include <freertos/semphr.h>  // FreeRTOS 互斥量接口
+#include "dns_engine.h"  // 引入不依赖硬件的 DNS 事务处理逻辑
+
+constexpr size_t kDnsRuleBufSize = dns::RuleBytes;  // 与协议引擎使用同一规则容量
+struct DNSFilterConfig {  // 用于跨任务传递的完整过滤配置
+    bool enabled = false;  // 默认关闭，载入配置后再决定
+    char allowlist[kDnsRuleBufSize] = {};  // 保存允许列表原文
+    char blocklist[kDnsRuleBufSize] = {};  // 保存拒绝列表原文
+};  // 结束 DNSFilterConfig 定义
+
+static constexpr size_t kDnsBlockedDomainCapacity = 50;  // 最多保留 50 个域名的详细统计
+
+struct DNSBlockedDomainStatEntry {  // 单个域名的拦截摘要
+    char domain[128] = {};  // 域名可保存 127 字节及结束符
+    uint32_t count = 0;  // 此域名累计命中次数
+    uint32_t lastBlockedAtUptimeSeconds = 0;  // 最后命中时的开机秒数
+};  // 结束 DNSBlockedDomainStatEntry 定义
+
+// 只有 DNS 任务操作套接字、未完成事务和应答缓存。
+// AsyncTCP 在互斥量保护下提交新配置，避免读取到只更新了一半的规则。
+static bool dnsIpBlockerEnabled = false;  // 保存网页配置的 IP 拦截开关
+static portMUX_TYPE gDnsBlockedLogMux = portMUX_INITIALIZER_UNLOCKED;  // 保护域名记录和累计次数
+static portMUX_TYPE ipMux = portMUX_INITIALIZER_UNLOCKED;  // 保护转发钩子与 DNS 任务共享的 IP 表
+static dns::IpTable ips;  // 存储已解析的目标 IPv4 地址
+
+static void dnsIpBlockerClear() {  // 清除 IP 表和对应统计
+    portENTER_CRITICAL(&ipMux);  // 加锁保护共享 IP 表
+    ips.count = ips.peak = ips.drops = 0;  // 同时重置有效条数、峰值和丢包数
+    portEXIT_CRITICAL(&ipMux);  // 释放锁，结束访问共享 IP 表
+}  // 结束 dnsIpBlockerClear 函数
+
+static void dnsIpBlockerGetStats(uint32_t *drops, uint32_t *count, uint32_t *peak) {  // 通过三个输出参数返回一致快照
+    portENTER_CRITICAL(&ipMux);  // 加锁保护共享 IP 表
+    *drops = ips.drops;  // 读取 IP 命中丢包次数
+    *count = ips.count;  // 读取有效记录数量
+    *peak = ips.peak;  // 读取历史最高占用
+    portEXIT_CRITICAL(&ipMux);  // 释放锁，结束访问共享 IP 表
+}  // 结束 dnsIpBlockerGetStats 函数
+
+extern "C" int dnsHookIp4CanForward(const struct pbuf *packet, uint32_t destHostOrder) {  // 为 lwIP 提供 IPv4 转发判定
+    // 传输层头部即使横跨多个缓冲区也能按偏移正确读取。
+    if (dns::externalDns(packet->tot_len, [packet](uint16_t offset) {  // 传入整个包长度和按偏移取字节的方法
+            return pbuf_get_at(packet, offset);  // 读取可能跨越链式缓冲区的报文字节
+        })) return 0;  // 外部 DNS 转发请求直接丢弃
+
+    const uint32_t now = millis();  // 在加锁前读取当前时间
+    portENTER_CRITICAL(&ipMux);  // 加锁保护共享 IP 表
+    const bool drop = ips.contains(destHostOrder, now);  // 检查目标地址是否命中尚未过期的条目
+    if (drop) ++ips.drops;  // 只统计 IP 表导致的丢包
+    portEXIT_CRITICAL(&ipMux);  // 释放锁，结束访问共享 IP 表
+    return drop ? 0 : -1;  // 零表示丢弃，负一让 lwIP 继续默认检查
+}  // 结束 C 链接声明
+
+class DNSWhitelistServer {  // 把 DNS 协议处理接到 ESP32 套接字和任务
+    int listener = -1, resolver = -1;  // 两个文件描述符分别服务客户端和上游
+    sockaddr_in target = {};  // 保存当前上游服务器地址与端口
+    dns::Engine<DNSWhitelistServer> engine;  // 协议引擎通过本类回调收发数据
+    uint8_t packet[dns::MaxPacket + 1];  // 多收一字节以识别超长数据报
+    SemaphoreHandle_t mutex = nullptr;  // 保护网页写入的配置快照
+    DNSFilterConfig pending;  // 等待 DNS 任务采用的新配置
+    bool pendingIp = false;  // 随配置同步的 IP 拦截开关
+    std::atomic<bool> changed{false}, reconnect{false};  // 用原子标志跨任务通知配置和网络变化
+    DNSBlockedDomainStatEntry blockedDomains_[kDnsBlockedDomainCapacity];  // 预分配域名拦截统计表
+    size_t blockedDomainCount_ = 0;  // 已有详细记录的域名数
+    uint32_t totalBlockedCount_ = 0;  // 包含明细表满后仍发生的拦截
+    unsigned burst = 0;  // 统计套接字连续就绪的轮数
+    uint32_t lastPrune = 0;  // 记录上次淘汰过期 IP 的时间
+
+    static int openUdp(uint16_t port) {  // 按指定端口创建非阻塞 UDP 套接字
+        int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);  // 选择 IPv4 和 UDP 数据报
+        if (fd < 0) return -1;  // 创建失败时返回无效描述符
+        sockaddr_in local = {};  // 清零地址，默认绑定所有本机接口
+        local.sin_family = AF_INET;  // 使用 IPv4 地址族
+        local.sin_port = htons(port);  // 把端口换为网络字节序
+        if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0 || bind(fd, (sockaddr *)&local, sizeof local) < 0) {  // 设置非阻塞模式并绑定本地端口
+            close(fd);  // 失败后释放已申请的描述符
+            return -1;  // 通知调用者初始化失败
+        }  // 结束条件分支
+        return fd;  // 返回已绑定的套接字
+    }  // 结束 openUdp 函数
+    void receive(int fd, bool online) {  // 处理一个已就绪的数据报
+        sockaddr_in from = {};  // 准备接收来源地址
+        socklen_t len = sizeof from;  // 告诉 recvfrom 可写入的地址空间大小
+        int n = recvfrom(fd, packet, sizeof packet, 0, (sockaddr *)&from, &len);  // 读取报文并取得来源 IP 和端口
+        if (n <= 0 || n > (int)dns::MaxPacket) return;  // 忽略读取失败、空包和超长包
+        if (fd == listener) {  // 本地监听端口收到的是客户端请求
+            engine.request({from.sin_addr.s_addr, from.sin_port}, packet, n, millis(), online);  // 保留客户端地址并交给请求解析器
+        } else if (online && from.sin_addr.s_addr == target.sin_addr.s_addr &&  // 上游响应必须来自当前配置的 DNS 地址
+                   from.sin_port == target.sin_port) {  // 还必须匹配目标服务器端口
+            engine.response(packet, n, millis());  // 把已验证来源的回答交给事务表
+        }  // 结束条件分支
+    }  // 结束 receive 函数
+
+  public:  // 提供任务入口和引擎回调
+    std::atomic<uint32_t> hits{0}, forwarded{0}, timeouts{0}, busy{0};  // 用原子计数供 HTTP 任务读取统计
+    DNSWhitelistServer() : engine(*this) {}  // 把自身作为协议引擎的网络适配器
+    bool begin(uint16_t port) {  // 建立客户端和上游两条收发通道
+        mutex = xSemaphoreCreateMutex();  // 分配跨任务配置互斥量
+        if (!mutex) return false;  // 无法保护共享配置时停止初始化
+        listener = openUdp(port);  // 绑定提供 DNS 服务的端口
+        resolver = openUdp(0);  // 端口零让系统分配临时源端口
+        target.sin_family = AF_INET;  // 上游解析器使用 IPv4
+        target.sin_port = htons(53);  // 上游目标端口固定为 53
+        if (listener >= 0 && resolver >= 0) return true;  // 两个套接字都成功才可以启动
+        if (listener >= 0) close(listener);  // 部分失败时关闭监听端口
+        if (resolver >= 0) close(resolver);  // 释放已创建的上游端口
+        return false;  // 向启动流程报告失败
+    }  // 结束 begin 函数
+    void publish(const DNSFilterConfig &config, bool ip) {  // 网页回调提交新规则而不直接修改引擎
+        if (!mutex) return;  // 初始化尚未完成时不访问锁
+        xSemaphoreTake(mutex, portMAX_DELAY);  // 等待上一个读写者释放配置
+        pending = config;  // 复制域名文本和总开关
+        pendingIp = ip;  // 一起保存 IP 拦截选项
+        changed.store(true);  // 通知服务循环加载快照
+        xSemaphoreGive(mutex);  // 允许 DNS 任务读取新配置
+    }  // 结束 publish 函数
+    void networkChanged() { reconnect.store(true); }  // 网络断开时只置位，实际清理由 DNS 任务负责
+
+    // 同时等待两个套接字，等待上限用于控制定时维护和配置同步的延迟。
+    // 任意方向有数据时都会提前唤醒，包括乱序到达的上游回答。
+    void service() {  // 执行一次事件等待和维护
+        fd_set fds;  // 准备读事件集合
+        FD_ZERO(&fds);  // 每轮重新清空集合
+        FD_SET(listener, &fds);  // 监听新的客户端请求
+        FD_SET(resolver, &fds);  // 同时监听上游回答
+        timeval wait = {0, 50000};  // 无流量时最多等待 50 毫秒
+        int ready = select((listener > resolver ? listener : resolver) + 1, &fds, nullptr, nullptr, &wait);  // 传入最大描述符加一，有数据就立即唤醒
+        if (ready < 0) {  // 等待操作出错
+            vTaskDelay(1);  // 暂停一个系统节拍，避免反复空转
+            return;  // 回到任务循环重试
+        }  // 结束条件分支
+
+        const uint32_t dnsIP = WiFi.status() == WL_CONNECTED ? uint32_t(WiFi.dnsIP(0)) : 0;  // 已联网时读取首选 DNS 地址，否则置零
+        if (reconnect.exchange(false) || dnsIP != target.sin_addr.s_addr) {  // 消费重连标记并检查服务器是否变化
+            target.sin_addr.s_addr = dnsIP;  // 更新上游目标
+            engine.invalidate();  // 清空之前网络的事务和缓存
+        }  // 结束条件分支
+        if (changed.load()) {  // 检查是否有待应用的网页配置
+            xSemaphoreTake(mutex, portMAX_DELAY);  // 读取期间阻止发布者覆盖快照
+            engine.configure(pending.enabled, pendingIp, pending.allowlist, pending.blocklist);  // 加载域名规则和 IP 选项并重置旧状态
+            changed.store(false);  // 标记这一版配置已处理
+            xSemaphoreGive(mutex);  // 结束配置读取
+        }  // 结束条件分支
+        const bool online = dnsIP != 0;  // 零地址表示没有可用上游
+        const uint32_t now = millis();  // 统一本轮维护使用的毫秒时间
+        engine.tick(now, online);  // 处理超时并按计划发起后台探测
+        // 定期清理 IP 表，让逐包运行的转发钩子只负责查找。
+        if (now - lastPrune >= 60000u) {  // 每分钟清理一次过期 IP
+            lastPrune = now;  // 更新时间基准
+            portENTER_CRITICAL(&ipMux);  // 加锁保护共享 IP 表
+            for (size_t i = ips.count; i > 0; --i) {  // 从末尾向前扫描便于原地删除
+                if (now - ips.entries[i - 1].seen >= 3600000u) {  // 一小时未刷新的记录过期
+                    --ips.count;  // 将有效范围缩短一项
+                    ips.entries[i - 1] = ips.entries[ips.count];  // 用末项填补空位，避免整体搬移
+                }  // 结束条件分支
+            }  // 结束本层循环
+            portEXIT_CRITICAL(&ipMux);  // 释放锁，结束访问共享 IP 表
+        }  // 结束条件分支
+        if (FD_ISSET(resolver, &fds)) receive(resolver, online);  // 优先处理上游回答，及时释放事务槽
+        if (FD_ISSET(listener, &fds)) receive(listener, online);  // 再处理本轮到达的客户端请求
+        hits.store(engine.hits);  // 发布缓存命中数
+        forwarded.store(engine.forwarded);  // 发布成功提交的查询数
+        timeouts.store(engine.timeouts);  // 发布超时次数
+        busy.store(engine.busy);  // 发布提交失败次数
+        // 持续有流量时也要给 IDLE1 留出运行时间。
+        if (!ready)  // 等待期间没有套接字就绪
+            burst = 0;  // 空闲轮次结束连续负载计数
+        else if (++burst >= 24) {  // 累计 24 个连续忙碌轮次
+            burst = 0;  // 重置连续计数
+            vTaskDelay(1);  // 让低优先级任务有机会运行
+        }  // 结束条件分支
+    }  // 结束 service 函数
+
+    uint16_t randomId() { return uint16_t(esp_random()); }  // 取随机数低 16 位作为候选事务编号
+    bool upstream(const uint8_t *p, size_t n) {  // 向当前上游提交完整查询
+        return sendto(resolver, p, n, 0, (sockaddr *)&target, sizeof target) == (int)n;  // 仅在发送字节数等于原长度时报告成功
+    }  // 结束 upstream 函数
+    void client(dns::Peer peer, const uint8_t *p, size_t n) {  // 用监听端口回复原始客户端
+        sockaddr_in dest = {};  // 初始化目标结构
+        dest.sin_family = AF_INET;  // 指定 IPv4
+        dest.sin_addr.s_addr = peer.address;  // 恢复客户端网络序地址
+        dest.sin_port = peer.port;  // 恢复原始源端口
+        sendto(listener, p, n, 0, (sockaddr *)&dest, sizeof dest);  // 从 DNS 监听端口发出回复
+    }  // 结束 client 函数
+    void clearIps() {  // 规则或网络变化时失效旧 IP
+        portENTER_CRITICAL(&ipMux);  // 加锁保护共享 IP 表
+        ips.count = 0;  // 保留累计统计，仅清空有效条目
+        portEXIT_CRITICAL(&ipMux);  // 释放锁，结束访问共享 IP 表
+    }  // 结束 clearIps 函数
+    void blockIp(uint32_t hostOrder) {  // 接收探测得到的主机序 IPv4 地址
+        if (!hostOrder) return;  // 忽略无效的全零地址
+        const uint32_t now = millis();  // 记录本次更新时间
+        portENTER_CRITICAL(&ipMux);  // 加锁保护共享 IP 表
+        ips.add(hostOrder, now);  // 保持与 lwIP 钩子一致的主机字节序
+        portEXIT_CRITICAL(&ipMux);  // 释放锁，结束访问共享 IP 表
+    }  // 结束 blockIp 函数
+    void blocked(const char *name);  // 声明域名命中统计入口
+    size_t copyBlockedDomains(DNSBlockedDomainStatEntry *dest, size_t maxEntries, uint32_t &total);  // 将排序后的统计复制给管理页
+    void clearBlockedRequests();  // 提供清空域名历史的接口
+};  // 结束 DNSWhitelistServer 定义
+
+void DNSWhitelistServer::blocked(const char *name) {  // 记录一次被规则拒绝的域名查询
+    if (!*name) return;  // 不登记空域名
+
+    uint32_t blockedAtUptimeSeconds = millis() / 1000;  // 以开机秒数记录最近命中时间
+
+    portENTER_CRITICAL(&gDnsBlockedLogMux);  // 加锁保护域名拦截统计
+    bool found = false;  // 标记当前域名是否已有统计
+    for (size_t i = 0; i < blockedDomainCount_; ++i) {  // 扫描已经使用的记录
+        if (strcmp(name, blockedDomains_[i].domain) == 0) {  // 逐字节匹配已规范化的域名
+            ++blockedDomains_[i].count;  // 累计该域名的拦截次数
+            blockedDomains_[i].lastBlockedAtUptimeSeconds = blockedAtUptimeSeconds;  // 刷新最后拦截时间
+            found = true;  // 避免随后重复创建条目
+            break;  // 找到记录后结束扫描
+        }  // 结束条件分支
+    }  // 结束本层循环
+
+    if (!found && blockedDomainCount_ < kDnsBlockedDomainCapacity) {  // 仅当域名未登记且有空间时新增
+        DNSBlockedDomainStatEntry entry = {};  // 将新记录清零
+        strlcpy(entry.domain, name, sizeof entry.domain);  // 按域名缓冲区长度安全复制
+        entry.count = 1;  // 首个请求计数为一
+        entry.lastBlockedAtUptimeSeconds = blockedAtUptimeSeconds;  // 记下第一次拦截时间
+        blockedDomains_[blockedDomainCount_++] = entry;  // 追加记录并递增已用条数
+    }  // 结束条件分支
+    ++totalBlockedCount_;  // 明细表已满时总次数仍然增长
+    portEXIT_CRITICAL(&gDnsBlockedLogMux);  // 释放锁，结束访问域名拦截统计
+}  // 结束 blocked 函数
+size_t DNSWhitelistServer::copyBlockedDomains(DNSBlockedDomainStatEntry *dest, size_t maxEntries,  // 复制明细到调用者指定的数组
+                                              uint32_t &totalBlockedCount) {  // 通过引用同时返回总拦截次数
+    totalBlockedCount = 0;  // 默认总数为零
+    if (dest == nullptr || maxEntries == 0) return 0;  // 没有输出空间则直接结束
+
+    portENTER_CRITICAL(&gDnsBlockedLogMux);  // 加锁保护域名拦截统计
+    totalBlockedCount = totalBlockedCount_;  // 获取与明细同一时刻的累计次数
+    size_t count = blockedDomainCount_ < maxEntries ? blockedDomainCount_ : maxEntries;  // 复制条数受实际记录数和目标容量双重限制
+
+    for (size_t i = 0; i < count; ++i) {  // 遍历所需的记录范围
+        dest[i] = blockedDomains_[i];  // 复制后可在锁外排序
+    }  // 结束本层循环
+    portEXIT_CRITICAL(&gDnsBlockedLogMux);  // 释放锁，结束访问域名拦截统计
+
+    for (size_t i = 0; i < count; ++i) {  // 按拦截次数从少到多排列副本
+        size_t bestIndex = i;  // 先把当前位置当作最小项
+        for (size_t j = i + 1; j < count; ++j) {  // 从后续记录寻找更小项
+            if (dest[j].count < dest[bestIndex].count ||  // 优先选择拦截次数更少的记录
+                (dest[j].count == dest[bestIndex].count &&  // 次数相同时再比较名称
+                 strcmp(dest[j].domain, dest[bestIndex].domain) < 0)) {  // 字典序更小的域名排在前面
+                bestIndex = j;  // 更新本轮候选位置
+            }  // 结束条件分支
+        }  // 结束本层循环
+        if (bestIndex != i) {  // 仅在顺序不对时交换
+            DNSBlockedDomainStatEntry tmp = dest[i];  // 暂存原位置的记录
+            dest[i] = dest[bestIndex];  // 把选中的记录移到前面
+            dest[bestIndex] = tmp;  // 将原记录放回腾出的槽位
+        }  // 结束条件分支
+    }  // 结束本层循环
+    return count;  // 返回实际写入的记录数
+}  // 结束 copyBlockedDomains 函数
+
+void DNSWhitelistServer::clearBlockedRequests() {  // 重置网页显示的域名历史
+    portENTER_CRITICAL(&gDnsBlockedLogMux);  // 加锁保护域名拦截统计
+    for (size_t i = 0; i < kDnsBlockedDomainCapacity; ++i) {  // 清理所有可用位置
+        blockedDomains_[i] = DNSBlockedDomainStatEntry{};  // 恢复空记录
+    }  // 结束本层循环
+    blockedDomainCount_ = 0;  // 下次从首项开始写入
+    totalBlockedCount_ = 0;  // 同时将总拦截次数归零
+    portEXIT_CRITICAL(&gDnsBlockedLogMux);  // 释放锁，结束访问域名拦截统计
+}  // 结束 clearBlockedRequests 函数
+#endif  // 结束条件编译 __cplusplus
+#endif  // 结束条件编译 WIFI_BRIDGE_ENABLED

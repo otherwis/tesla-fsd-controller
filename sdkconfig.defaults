@@ -1,27 +1,51 @@
+# 启动时自动运行 Arduino 的 setup 和 loop
 CONFIG_AUTOSTART_ARDUINO=y
+# 每秒 1000 个 FreeRTOS 节拍，每个节拍约 1 毫秒
 CONFIG_FREERTOS_HZ=1000
+# 允许读取每个核心的空闲任务统计
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+# 在任务切换时累计运行时间
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
+# 使用与采样窗口相同的微秒时钟
+CONFIG_FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER=y
+# 默认模板采用 8 MB，具体容量由各环境配置覆盖
 CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+# 使用明确配置的 Flash 容量
 CONFIG_ESPTOOLPY_FLASHSIZE_DETECT=n
+# 选择项目自定义分区布局
 CONFIG_PARTITION_TABLE_CUSTOM=y
+# 指定包含分区偏移和大小的 CSV
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="min_spiffs.csv"
+# 启用链路层到网络层的数据复制
 CONFIG_LWIP_L2_TO_L3_COPY=y
+# 允许 IPv4 数据包跨接口转发
 CONFIG_LWIP_IP_FORWARD=y
+# 允许热点客户端共享上游 IPv4 地址和端口
 CONFIG_LWIP_IPV4_NAPT=y
+# 为启动配置选择四线 Flash 访问模式
 CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
 
-# ── Wi-Fi / TCP throughput tuning (v1.4.31+) ──────────────────────────────
+# Wi-Fi / TCP throughput tuning (v1.4.31+)
 # IDF default TCP window/send buffer of 5760 caps single-stream throughput
-# at ~2.3 Mbps (window÷RTT). 11520 doubles that; cost ~6 KB RAM/connection,
+# at ~2.3 Mbps (window/RTT). 11520 doubles that; cost ~6 KB RAM/connection,
 # worst case ~96 KB at 16 concurrent TCP connections (well within budget).
+# 将 lwIP 默认 TCP 接收窗口设为 11520 字节
 CONFIG_LWIP_TCP_WND_DEFAULT=11520
+# 为每条 TCP 连接配置发送缓冲容量
 CONFIG_LWIP_TCP_SND_BUF_DEFAULT=11520
+# 为旧版配置键保留相同接收窗口
 CONFIG_TCP_WND_DEFAULT=11520
+# 为旧版配置键保留相同发送容量
 CONFIG_TCP_SND_BUF_DEFAULT=11520
-# Deeper TCP receive mailbox — fewer drops under NAPT burst load.
+# Deeper TCP receive mailbox - fewer drops under NAPT burst load.
+# 增大 TCP 接收消息队列以容纳突发流量
 CONFIG_LWIP_TCP_RECVMBOX_SIZE=12
 # Move lwip hot paths into IRAM. +10-20% throughput, costs ~10 KB IRAM.
+# 将 lwIP 常用路径放入内部指令 RAM
 CONFIG_LWIP_IRAM_OPTIMIZATION=y
 # Larger Block-Ack window lets AMPDU batch more frames per ACK cycle.
 # Bridge env peaks around here; cost ~2 KB RAM per window.
+# 发送方向使用 16 帧块确认窗口
 CONFIG_ESP32_WIFI_TX_BA_WIN=16
+# 接收方向也使用 16 帧块确认窗口
 CONFIG_ESP32_WIFI_RX_BA_WIN=16
