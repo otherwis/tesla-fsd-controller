@@ -5,6 +5,7 @@
 #include <Preferences.h>  // 读写非易失存储中的配置
 #include <esp_task_wdt.h>  // 任务看门狗的初始化、注册和喂狗接口
 #include <esp_netif.h>  // 管理热点网络接口和 DHCP 选项
+#include <dhcpserver/dhcpserver.h>  // 声明 dhcps_offer_t 和 OFFER_DNS
 #include <esp_wifi.h>  // 底层 Wi-Fi 协议、带宽和省电设置
 #include <esp_timer.h>  // 使用 64 位启动计时器，避免毫秒计数约 49 天后回绕
 #include <atomic>  // 让网页一次读取同一窗口的双核数据
@@ -357,7 +358,19 @@ static void dnsTask(void*) {  // FreeRTOS 调用的 DNS 任务入口
 
 void setup() {  // Arduino 启动后执行一次初始化
     Serial.begin(115200);  // 串口速率与监视器保持一致
+#if ESP_IDF_VERSION_MAJOR >= 5
+    esp_task_wdt_config_t wdtConfig = {};
+    wdtConfig.timeout_ms = 30000;
+    wdtConfig.idle_core_mask = (1U << portNUM_PROCESSORS) - 1;
+    wdtConfig.trigger_panic = true;
+    esp_err_t wdtStatus = esp_task_wdt_reconfigure(&wdtConfig);
+    if (wdtStatus == ESP_ERR_INVALID_STATE) {
+        wdtStatus = esp_task_wdt_init(&wdtConfig);
+    }
+    ESP_ERROR_CHECK(wdtStatus);
+#else
     ESP_ERROR_CHECK(esp_task_wdt_init(30, true));  // 任务看门狗设为 30 秒，超时触发 panic
+#endif
     Preferences prefs;  // 创建读取启动参数的句柄
     prefs.begin("fsd", false);  // 以读写方式打开原有网络配置区
     strlcpy(apSSID, prefs.getString(NV_AP_SSID, prefs.getString("apSSID", apSSID)).c_str(), sizeof(apSSID));  // 优先读新键，再回退到旧键和默认热点名
@@ -368,7 +381,7 @@ void setup() {  // Arduino 启动后执行一次初始化
     prefs.end();  // 释放 NVS 句柄
 
     WiFi.persistent(false);  // 由应用统一保存凭据，避免驱动重复写入
-    WiFi.setAutoReconnect(true);  // 允许 STA 断线后自动重连
+    WiFi.setAutoReconnect(false);  // DNS 启动成功前禁止 STA 自动重连
     WiFi.mode(WIFI_AP_STA);  // 同时作为热点和上游客户端
     setCpuFrequencyMhz(240);  // 把 CPU 主频设为 240 MHz
     esp_wifi_set_protocol(WIFI_IF_AP,  WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);  // 热点允许 802.11b、g、n 设备接入
@@ -411,11 +424,16 @@ void setup() {  // Arduino 启动后执行一次初始化
         WiFi.mode(WIFI_OFF);  // 关闭 Wi-Fi 模块
         return;  // 停止 setup 继续执行，避免后续依赖 DNS 的操作
     }
+    WiFi.setAutoReconnect(true);  // DNS 已就绪，允许 STA 断线后自动重连
     setupWebServer();  // 保留网页入口以便查看状态
     ESP_ERROR_CHECK(esp_task_wdt_add(nullptr));  // 让运行 setup 和 loop 的任务接受看门狗监控
 }  // 结束 setup 函数
 
 void loop() {  // Arduino 主任务反复执行网络维护
+    if (!dnsReady) {  // setup 失败返回后仍会进入 loop，禁止上游连接、重试和 NAT 转发
+        delay(1000);
+        return;
+    }
     esp_task_wdt_reset();  // 当前主任务向看门狗签到
     if (restartPending) {  // 检查网页是否请求重启
         delay(1000);  // 给 HTTP 响应预留一秒发送时间
